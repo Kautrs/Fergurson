@@ -1,0 +1,1005 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Simulador Geodesico 3D - Cuenca de Ferguson Gen II</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #05080c; color: #c5d1eb; font-family: monospace; overflow: hidden; user-select: none; }
+  header { height: 46px; background: #0d131d; padding: 0 16px; border-bottom: 1px solid #1c2838; display: flex; justify-content: space-between; align-items: center; }
+  h1 { font-size: 13px; margin: 0; color: #5ccfe6; letter-spacing: 0.8px; }
+  .controls { display: flex; gap: 12px; align-items: center; font-size: 11px; }
+  label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+  input[type="range"] { accent-color: #5ccfe6; cursor: pointer; width: 95px; }
+  button { background: #162133; color: #5ccfe6; border: 1px solid #2b3e59; padding: 4px 10px; font-family: monospace; cursor: pointer; font-size: 11px; }
+  button:hover { background: #20304a; }
+  canvas { display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #hud { position: fixed; bottom: 14px; left: 14px; background: rgba(13,19,29,0.92); border: 1px solid #1c2838; padding: 10px 14px; font-size: 11px; line-height: 1.6; pointer-events: none; }
+  #help { position: fixed; bottom: 14px; right: 14px; background: rgba(13,19,29,0.85); border: 1px solid #1c2838; padding: 8px 12px; font-size: 10px; color: #7f8fa6; pointer-events: none; text-align: right; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FERGUSON GEN-II 3D // SIMULADOR TOPOGRAFICO Y ORBITAL</h1>
+  <div class="controls">
+
+
+    <label>Area Real: <input type="range" id="compSlider" min="0" max="100" value="0"> <span id="compVal">0%</span></label>
+    <label>Exageracion Z: <input type="range" id="zScaleSlider" min="1" max="4" step="0.5" value="1"> <span id="zScaleVal">1.0x</span></label>
+
+
+
+    <label><input type="checkbox" id="showCelestial" checked> Sol/Luna 3D</label>
+    <label><input type="checkbox" id="showGrid" checked> Malla</label>
+    <button id="btnProfile">Vista Perfil</button>
+    <button id="btnReset">Vista 3D</button>
+  </div>
+</header>
+<canvas id="sim3d"></canvas>
+<div id="hud">
+  <div>Camara Pitch: <span id="hudPitch">32</span>&deg; | Yaw: <span id="hudYaw">0</span>&deg; | Zoom: <span id="hudZoom">1.0</span>x</div>
+  <div>Rotacion Chasis (120h): <span id="hudRot">0.0</span>&deg; | Ciclo Solar (24h): <span id="hudSun">0.0</span>&deg;</div>
+  <div>Perfil Sinusoidal: Polo N (3,180 km) &rarr; Ecuador (0 km) &rarr; Antartida (3,180 km)</div>
+</div>
+<div id="help">
+  Clic Izq + Arrastrar: Orbitar 3D | Clic Der / Shift + Arrastrar: Mover | Rueda: Zoom
+</div>
+<script>
+(function() {
+  var canvas = document.getElementById('sim3d');
+  var ctx = canvas.getContext('2d');
+  var compSlider = document.getElementById('compSlider');
+  var compVal = document.getElementById('compVal');
+  var zScaleSlider = document.getElementById('zScaleSlider');
+  var zScaleVal = document.getElementById('zScaleVal');
+  var showCelestial = document.getElementById('showCelestial');
+  var showGrid = document.getElementById('showGrid');
+  var btnProfile = document.getElementById('btnProfile');
+  var btnReset = document.getElementById('btnReset');
+
+  var MAX_R = 20000;
+  var MAX_ALT = 3180;
+  var DEG2RAD = Math.PI / 180;
+
+  var cam = {
+    yaw: -0.45,
+    pitch: 0.58,
+    zoom: 2.1,
+    panX: 0,
+    panY: 30,
+    dragging: false,
+    panning: false,
+    lastX: 0,
+    lastY: 0
+  };
+
+  var sim = {
+    compensation: 0.0,
+    zExaggeration: 1.0,
+    chassisDeg: 0,
+    sunDeg: 0,
+    sunLat: 15,
+    yearPhase: 0
+  };
+
+
+  function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight - 46;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+
+  function latToRadius(lat) {
+    return ((90 - lat) / 180) * MAX_R;
+  }
+
+  function getElevationKm(r) {
+    var norm = Math.min(Math.max(r / MAX_R, 0), 1);
+    return (MAX_ALT / 2) * (1 + Math.cos(2 * Math.PI * norm));
+  }
+
+  function getSlopeDeg(r) {
+    var norm = Math.min(Math.max(r / MAX_R, 0), 1);
+    var dH_dr = -(MAX_ALT * Math.PI / MAX_R) * Math.sin(2 * Math.PI * norm);
+    return Math.abs(Math.atan(dH_dr) * (180 / Math.PI));
+  }
+
+  // Convierte (lat, lon) sobre el terreno sinusoidal a coordenadas 3D (x, y, z) en km
+  function geoToWorld3D(lat, lon, cLon) {
+    var r = latToRadius(lat);
+    var z = getElevationKm(r) * sim.zExaggeration;
+
+    var thetaStretched = (lon + sim.chassisDeg) * DEG2RAD;
+    var xStretch = r * Math.sin(thetaStretched);
+    var yStretch = -r * Math.cos(thetaStretched);
+
+    var thetaCenter = (cLon + sim.chassisDeg) * DEG2RAD;
+    var dLon = (lon - cLon) * DEG2RAD;
+    var rNorm = Math.max(r / MAX_R, 0.015);
+    var sphereRatio = (0.63661977 * Math.cos(lat * DEG2RAD)) / rNorm;
+    var thetaTrue = thetaCenter + dLon * sphereRatio;
+
+    var xTrue = r * Math.sin(thetaTrue);
+    var yTrue = -r * Math.cos(thetaTrue);
+
+    var t = sim.compensation;
+    return {
+      x: xStretch * (1 - t) + xTrue * t,
+      y: yStretch * (1 - t) + yTrue * t,
+      z: z
+    };
+  }
+
+  // Convierte coordenadas libres (r, azimutDeg, altKm) para el Sol, Luna y anillos orbitales
+  function polarToWorld3D(r, azimutDeg, altKm) {
+    var rad = azimutDeg * DEG2RAD;
+    return {
+      x: r * Math.sin(rad),
+      y: -r * Math.cos(rad),
+      z: altKm * sim.zExaggeration
+    };
+  }
+
+  // Proyecta un punto 3D (x, y, z en km) a coordenadas de pantalla 2D + profundidad Z
+  function project3D(pt) {
+    var cosY = Math.cos(cam.yaw);
+    var sinY = Math.sin(cam.yaw);
+    var x1 = pt.x * cosY - pt.y * sinY;
+    var y1 = pt.x * sinY + pt.y * cosY;
+    var z1 = pt.z;
+
+    var cosP = Math.cos(cam.pitch);
+    var sinP = Math.sin(cam.pitch);
+    var y2 = y1 * cosP - z1 * sinP;
+    var z2 = y1 * sinP + z1 * cosP;
+
+    var baseScale = (Math.min(canvas.width, canvas.height) * 0.42) / MAX_R;
+    var fov = 68000;
+    var depth = fov + y2;
+    var persp = fov / Math.max(depth, 5000);
+    var scale = baseScale * cam.zoom * persp;
+
+    return {
+      sx: canvas.width * 0.5 + cam.panX + x1 * scale,
+      sy: canvas.height * 0.52 + cam.panY - z2 * scale,
+      depth: y2,
+      scale: scale
+    };
+  }
+
+  var LANDMASSES = [];
+
+  // --- BASE DE DATOS CARTOGRAFICA DE ALTA RESOLUCION ---
+  LANDMASSES.push({
+    name: "Norteamerica", cLon: -100, cLat: 45, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [71.3,-156.5],[70.5,-160.0],[68.9,-166.2],[66.1,-166.0],[65.6,-168.0],[64.5,-165.4],
+      [63.2,-164.5],[61.5,-166.1],[59.8,-164.2],[58.7,-161.8],[58.9,-157.0],[57.0,-158.5],
+      [55.2,-162.7],[54.8,-163.4],[55.6,-160.2],[57.5,-155.3],[59.2,-154.0],[61.2,-150.0],
+      [60.1,-149.4],[60.5,-145.8],[59.5,-139.7],[58.2,-136.5],[56.5,-135.0],[54.7,-130.5],
+      [52.1,-128.4],[50.3,-127.8],[48.5,-124.7],[48.3,-122.4],[46.2,-124.0],[43.4,-124.4],
+      [40.4,-124.4],[38.0,-123.0],[37.8,-122.5],[36.6,-121.9],[34.5,-120.6],[33.8,-118.4],
+      [32.5,-117.1],[30.0,-115.8],[27.8,-115.0],[24.7,-112.2],[22.9,-109.9],[24.2,-110.3],
+      [26.8,-111.8],[29.5,-113.5],[31.7,-114.7],[31.3,-113.5],[28.0,-111.1],[25.6,-109.1],
+      [23.2,-106.4],[20.4,-105.7],[18.9,-104.0],[16.8,-99.9],[15.7,-96.5],[16.2,-94.9],
+      [14.6,-92.3],[13.2,-87.7],[11.0,-85.7],[9.5,-84.6],[8.4,-83.3],[7.3,-80.5],
+      [8.9,-79.5],[9.2,-78.0],[9.5,-78.9],[9.3,-82.2],[10.9,-83.7],[12.4,-83.6],
+      [15.0,-83.2],[15.9,-85.9],[15.7,-88.6],[17.5,-88.2],[18.5,-88.3],[20.5,-87.1],
+      [21.5,-87.1],[21.3,-89.6],[19.8,-90.5],[18.6,-91.8],[18.2,-94.4],[19.2,-96.1],
+      [21.5,-97.4],[22.3,-97.8],[25.9,-97.1],[27.8,-97.1],[29.3,-94.8],[29.7,-93.8],
+      [29.1,-89.2],[30.2,-88.8],[30.4,-86.5],[29.7,-85.0],[29.9,-83.6],[27.9,-82.8],
+      [25.2,-81.1],[25.1,-80.4],[26.7,-80.0],[28.5,-80.6],[30.7,-81.4],[32.0,-80.9],
+      [33.8,-78.5],[35.2,-75.5],[36.9,-76.0],[38.8,-76.4],[39.3,-75.2],[38.9,-74.9],
+      [40.6,-74.0],[41.3,-71.8],[41.7,-70.0],[42.3,-71.0],[43.7,-70.2],[44.8,-67.0],
+      [45.2,-66.0],[43.5,-65.5],[44.6,-63.6],[45.6,-61.0],[47.0,-60.4],[46.0,-64.0],
+      [48.0,-65.0],[49.1,-64.5],[48.8,-68.5],[47.0,-70.8],[49.2,-68.1],[50.2,-64.0],
+      [51.4,-57.1],[52.2,-55.6],[53.8,-57.0],[55.5,-60.2],[58.4,-62.6],[60.4,-64.6],
+      [59.0,-65.8],[58.3,-68.2],[60.0,-69.8],[61.1,-69.6],[62.4,-73.7],[62.5,-78.0],
+      [59.5,-77.8],[56.3,-76.5],[54.6,-79.5],[51.5,-78.8],[51.8,-80.8],[54.8,-82.3],
+      [56.8,-88.5],[58.8,-94.1],[61.1,-94.0],[63.8,-92.0],[64.1,-88.0],[66.5,-86.2],
+      [69.7,-82.5],[69.8,-85.5],[68.2,-89.0],[71.2,-93.5],[71.9,-95.2],[69.5,-96.5],
+      [68.3,-100.0],[67.8,-105.0],[68.5,-110.0],[69.8,-117.0],[70.2,-124.5],[69.4,-133.0],
+      [69.6,-139.0],[70.2,-146.0],[71.0,-152.0]
+    ]
+  });
+
+
+
+  LANDMASSES.push({
+    name: "Groenlandia", cLon: -42, cLat: 72, fill: "#38765a", stroke: "#95d5b2",
+    pts: [
+      [83.1,-34.0],[82.5,-22.0],[81.2,-17.5],[79.0,-18.0],[76.5,-18.8],[74.0,-21.0],
+      [70.5,-22.0],[68.5,-27.5],[65.6,-37.0],[63.0,-41.5],[60.0,-44.2],[61.2,-48.5],
+      [64.2,-51.8],[67.0,-53.8],[70.0,-54.5],[72.8,-56.0],[75.5,-58.5],[76.8,-69.0],
+      [78.5,-72.0],[80.5,-66.0],[82.0,-55.0],[83.0,-44.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Isla Baffin", cLon: -72, cLat: 68, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [73.5,-85.0],[72.5,-76.0],[70.0,-68.0],[66.5,-62.0],[64.5,-65.5],[62.5,-66.5],
+      [64.5,-74.0],[65.5,-78.0],[68.5,-76.0],[70.0,-80.0],[71.5,-85.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Isla Victoria", cLon: -110, cLat: 70, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [73.0,-114.0],[72.0,-105.0],[69.5,-102.0],[68.8,-108.0],[69.5,-116.0],[71.5,-118.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Isla Ellesmere", cLon: -80, cLat: 79, fill: "#38765a", stroke: "#95d5b2",
+    pts: [
+      [83.0,-70.0],[81.5,-64.0],[78.5,-75.0],[76.5,-81.0],[77.5,-88.0],[80.5,-86.0],[82.5,-80.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Terranova", cLon: -56, cLat: 48.5, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [51.5,-55.5],[49.0,-53.5],[47.5,-52.8],[46.8,-54.2],[47.6,-59.2],[49.5,-58.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Cuba", cLon: -79.5, cLat: 21.8, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [21.9,-84.9],[23.1,-82.4],[23.2,-80.8],[22.1,-77.8],[20.3,-74.2],[19.9,-75.2],
+      [19.9,-77.7],[21.5,-79.0],[22.0,-81.5],[21.8,-83.8]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "La Espanola", cLon: -71.5, cLat: 19.0, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [19.9,-73.3],[19.8,-70.7],[19.2,-69.2],[18.4,-68.4],[18.2,-71.5],[18.3,-74.4],[19.0,-72.8]
+    ]
+  });
+
+
+  LANDMASSES.push({
+    name: "Sudamerica", cLon: -58, cLat: -15, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [12.4,-71.7],[11.0,-74.8],[9.5,-75.6],[8.5,-77.3],[7.2,-77.8],[4.0,-77.4],
+      [1.5,-78.9],[-0.5,-80.5],[-2.2,-80.9],[-3.5,-80.5],[-5.0,-81.3],[-6.8,-80.0],
+      [-9.1,-78.6],[-12.1,-77.1],[-14.0,-76.3],[-16.3,-73.6],[-18.4,-70.3],[-20.2,-70.1],
+      [-23.6,-70.4],[-27.1,-70.8],[-30.0,-71.4],[-33.0,-71.6],[-36.8,-73.1],[-39.8,-73.4],
+      [-41.8,-73.8],[-44.0,-74.2],[-46.8,-75.2],[-49.5,-75.5],[-52.4,-74.8],[-53.8,-71.0],
+      [-52.6,-68.5],[-51.6,-69.0],[-49.3,-67.7],[-47.8,-65.8],[-45.9,-67.5],[-44.5,-65.3],
+      [-42.8,-64.3],[-41.0,-62.8],[-39.0,-62.0],[-38.0,-57.5],[-36.3,-56.7],[-34.5,-58.4],
+      [-34.9,-55.0],[-33.8,-53.4],[-32.1,-52.1],[-29.3,-49.7],[-26.8,-48.6],[-24.0,-46.3],
+      [-23.0,-43.2],[-21.8,-41.0],[-19.6,-39.8],[-16.4,-39.0],[-13.0,-38.5],[-10.5,-36.4],
+      [-8.1,-34.9],[-5.8,-35.2],[-5.1,-35.5],[-3.7,-38.5],[-2.5,-44.3],[-1.3,-48.5],
+      [0.0,-50.0],[2.1,-50.8],[4.4,-51.6],[5.9,-54.0],[6.8,-58.2],[8.5,-60.0],
+      [10.0,-62.2],[10.7,-63.2],[10.6,-67.0],[11.5,-69.5],[12.0,-71.2]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Tierra del Fuego", cLon: -68.5, cLat: -54.0, fill: "#38765a", stroke: "#95d5b2",
+    pts: [
+      [-52.7,-69.2],[-53.5,-68.1],[-54.7,-65.2],[-55.0,-67.0],[-54.5,-69.5],[-53.3,-70.4]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Islas Malvinas", cLon: -59.5, cLat: -51.8, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [-51.3,-60.5],[-51.3,-58.0],[-52.2,-58.4],[-52.3,-60.8]
+    ]
+  });
+
+
+  LANDMASSES.push({
+    name: "Europa", cLon: 18, cLat: 50, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [36.0,-5.6],[37.0,-8.9],[38.7,-9.5],[41.1,-8.7],[43.4,-8.4],[43.5,-5.6],
+      [43.3,-1.8],[45.6,-1.1],[47.5,-3.0],[48.4,-4.8],[48.7,-2.0],[49.7,-1.9],
+      [49.5,0.1],[51.0,2.0],[52.0,4.2],[53.5,6.5],[54.0,8.8],[55.5,8.1],
+      [57.7,10.6],[56.1,10.2],[54.5,10.0],[54.2,12.1],[54.5,14.2],[54.4,18.6],
+      [55.7,21.1],[57.6,21.8],[59.4,24.7],[59.9,30.2],[60.6,28.7],[60.2,24.9],
+      [60.5,21.3],[63.1,21.6],[65.8,24.2],[65.6,22.2],[63.8,20.3],[60.6,17.2],
+      [59.3,18.1],[56.2,15.6],[55.4,13.0],[57.7,11.9],[59.9,10.7],[58.0,7.5],
+      [59.0,5.7],[60.4,5.3],[62.5,6.1],[63.4,10.4],[65.0,11.8],[67.3,14.4],
+      [68.4,16.0],[69.7,18.9],[71.1,25.8],[70.4,31.1],[69.1,33.1],[66.9,41.3],
+      [65.5,40.0],[64.6,40.5],[66.0,44.2],[68.6,43.5],[68.3,53.5],[69.7,60.5],
+      [60.0,60.0],[51.0,55.0],[46.5,48.0],[45.0,37.4],[46.6,38.3],[47.2,39.7],
+      [45.3,36.5],[44.5,33.5],[46.5,30.7],[44.2,28.6],[42.5,27.5],[41.2,29.1],
+      [40.7,26.1],[40.6,22.9],[39.3,23.0],[38.0,23.7],[37.6,22.8],[36.4,22.5],
+      [37.0,21.6],[38.3,21.8],[39.6,20.2],[40.5,19.4],[42.4,18.7],[43.5,16.4],
+      [45.0,13.8],[45.6,13.8],[45.4,12.3],[44.0,12.6],[42.5,14.2],[41.1,16.9],
+      [40.1,18.5],[39.8,16.5],[38.1,15.6],[38.9,16.2],[40.8,14.2],[41.8,12.2],
+      [43.5,10.3],[44.4,8.9],[43.7,7.4],[43.3,5.4],[43.4,3.4],[42.4,3.2],
+      [41.4,2.2],[40.7,0.8],[39.5,-0.3],[38.3,-0.5],[36.8,-2.4],[36.5,-4.6]
+    ]
+  });
+
+
+
+
+  LANDMASSES.push({
+    name: "Gran Bretana", cLon: -2.5, cLat: 54.0, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [58.6,-3.1],[57.7,-1.8],[56.0,-2.6],[54.5,-0.6],[53.0,0.4],[52.6,1.7],
+      [51.5,1.2],[51.1,1.3],[50.7,-1.1],[50.1,-5.5],[51.5,-5.0],[52.0,-4.8],
+      [53.4,-3.1],[54.8,-3.6],[55.8,-4.9],[57.0,-5.8],[58.4,-5.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Irlanda", cLon: -8.0, cLat: 53.3, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [55.3,-7.3],[54.6,-5.5],[53.3,-6.1],[52.2,-6.4],[51.5,-9.8],[52.6,-9.7],
+      [53.4,-10.1],[54.3,-8.6],[55.1,-8.3]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Islandia", cLon: -19.0, cLat: 65.0, fill: "#38765a", stroke: "#95d5b2",
+    pts: [
+      [66.4,-22.5],[66.5,-16.0],[65.2,-13.6],[63.8,-17.0],[63.4,-19.1],[64.1,-22.0],
+      [64.9,-23.8],[65.6,-24.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Sicilia", cLon: 14.2, cLat: 37.5, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [38.2,15.6],[37.5,15.1],[36.7,15.1],[37.5,13.0],[38.1,12.7],[38.0,14.1]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Cerdena", cLon: 9.0, cLat: 40.0, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [41.2,9.3],[40.2,9.7],[39.1,9.5],[38.9,8.4],[40.5,8.2],[40.9,8.8]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Corcega", cLon: 9.1, cLat: 42.1, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [43.0,9.4],[42.1,9.5],[41.4,9.2],[41.6,8.8],[42.6,8.7]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Creta", cLon: 24.9, cLat: 35.2, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [35.6,23.6],[35.4,25.1],[35.2,26.3],[35.0,25.7],[35.1,24.2]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Africa", cLon: 20, cLat: 5, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [35.8,-5.9],[35.2,-2.9],[36.8,3.0],[37.3,9.9],[36.8,11.1],[34.0,10.1],
+      [33.1,11.5],[32.9,13.2],[31.2,16.6],[30.3,19.6],[32.1,20.0],[32.9,22.2],
+      [31.5,25.2],[31.2,29.9],[31.5,32.3],[30.0,32.5],[28.0,33.4],[25.5,34.6],
+      [22.0,36.8],[19.6,37.2],[15.6,39.4],[13.0,42.7],[11.6,43.1],[11.9,51.3],
+      [10.4,51.3],[7.0,49.4],[4.5,47.9],[2.0,45.3],[-0.5,42.5],[-2.3,40.9],
+      [-4.0,39.7],[-6.8,39.3],[-10.5,40.5],[-14.5,40.7],[-17.5,37.5],[-19.8,34.8],
+      [-21.8,35.4],[-24.0,35.5],[-26.0,32.6],[-29.9,31.0],[-33.0,27.9],[-34.0,25.6],
+      [-34.8,20.0],[-34.4,18.5],[-32.8,17.9],[-28.6,16.5],[-26.6,15.1],[-22.9,14.5],
+      [-17.3,11.8],[-15.2,12.1],[-12.5,13.4],[-8.8,13.2],[-6.0,12.3],[-4.4,11.5],
+      [-1.0,9.4],[0.6,9.4],[2.4,9.8],[4.0,9.2],[4.4,7.0],[4.3,6.0],
+      [6.4,3.4],[6.1,1.2],[5.5,-0.2],[4.8,-2.0],[5.2,-4.0],[4.4,-7.5],
+      [6.3,-10.8],[8.5,-13.3],[10.9,-14.6],[12.3,-16.7],[14.7,-17.5],[16.0,-16.5],
+      [19.5,-16.5],[20.8,-17.1],[23.7,-15.9],[26.1,-14.5],[27.9,-12.9],[30.4,-9.6],
+      [33.6,-7.6],[35.0,-6.2]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Madagascar", cLon: 46.8, cLat: -19.0, fill: "#38765a", stroke: "#95d5b2",
+    pts: [
+      [-12.0,49.3],[-13.5,50.0],[-15.4,50.4],[-18.1,49.4],[-21.5,48.3],[-25.0,47.0],
+      [-25.6,45.2],[-23.4,43.7],[-20.3,44.3],[-17.5,44.0],[-15.7,46.3],[-13.4,48.3]
+    ]
+  });
+
+
+
+  LANDMASSES.push({
+    name: "Asia Occidental e India", cLon: 65, cLat: 24, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [41.2,29.1],[42.0,35.0],[41.5,41.6],[45.0,37.4],[46.5,48.0],[51.0,55.0],
+      [45.0,70.0],[36.0,76.0],[28.0,88.0],[22.0,89.0],[21.5,87.0],[19.3,85.0],
+      [16.5,82.2],[13.1,80.3],[10.3,79.8],[8.1,77.5],[9.9,76.3],[12.9,74.8],
+      [15.4,73.8],[19.0,72.8],[21.0,70.2],[22.5,69.0],[23.8,68.5],[24.8,67.0],
+      [25.2,61.5],[26.6,57.1],[27.2,56.3],[29.0,50.8],[30.0,48.0],[29.3,48.0],
+      [26.5,50.1],[25.3,51.5],[24.4,54.4],[25.3,55.3],[26.2,56.2],[23.6,58.6],
+      [22.5,59.8],[19.0,57.8],[17.0,54.1],[15.0,50.5],[12.7,45.0],[13.0,43.3],
+      [16.9,42.5],[21.5,39.2],[24.1,38.0],[28.0,34.6],[29.5,34.9],[28.0,33.4],
+      [31.5,32.3],[31.5,34.5],[33.9,35.5],[36.0,36.0],[36.8,34.6],[36.2,32.4],
+      [36.8,30.7],[36.6,28.0],[38.4,27.1],[40.1,26.3],[40.7,29.4]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Sri Lanka", cLon: 80.7, cLat: 7.8, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [9.8,80.2],[8.6,81.2],[7.0,81.8],[6.0,80.2],[7.2,79.8],[9.0,79.9]
+    ]
+  });
+
+
+  LANDMASSES.push({
+    name: "Asia Oriental", cLon: 105, cLat: 50, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [69.7,60.5],[71.0,67.0],[72.8,70.5],[71.5,73.0],[73.5,80.5],[75.5,88.0],
+      [77.7,104.3],[76.0,113.0],[73.0,118.0],[72.5,126.0],[71.5,135.0],[70.8,148.0],
+      [69.5,162.0],[68.5,175.0],[66.1,-169.7],[64.5,-173.0],[62.5,179.0],[60.0,166.0],
+      [56.0,162.5],[51.0,156.8],[55.0,155.5],[59.5,150.8],[59.3,143.2],[54.5,137.5],
+      [51.5,140.8],[46.0,137.8],[42.8,131.0],[40.0,127.5],[35.1,129.0],[34.5,126.5],
+      [37.5,126.2],[39.8,124.3],[38.9,121.6],[40.8,121.0],[39.0,117.7],[37.8,119.0],
+      [37.4,122.6],[35.5,119.6],[32.0,121.8],[30.5,121.5],[28.0,121.2],[25.0,119.0],
+      [22.5,114.2],[21.5,111.0],[20.3,110.3],[21.5,108.0],[19.5,105.8],[16.0,108.3],
+      [12.5,109.4],[10.4,107.0],[8.6,104.8],[10.5,103.5],[13.4,100.8],[12.0,99.8],
+      [7.8,98.3],[3.0,101.4],[1.3,103.8],[4.2,103.4],[6.2,102.2],[9.2,99.3],
+      [13.0,98.5],[16.5,97.6],[16.2,94.3],[20.1,92.9],[22.3,91.8],[22.0,89.0],
+      [28.0,88.0],[36.0,76.0],[45.0,70.0],[51.0,55.0],[60.0,60.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Taiwan", cLon: 121.0, cLat: 23.7, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [25.3,121.5],[24.0,121.6],[22.0,120.8],[23.5,120.1],[25.0,121.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Hainan", cLon: 109.7, cLat: 19.2, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [20.0,110.3],[19.2,110.6],[18.2,109.5],[19.0,108.6],[19.8,109.2]
+    ]
+  });
+
+
+  LANDMASSES.push({
+    name: "Hokkaido", cLon: 142.5, cLat: 43.3, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [45.5,141.9],[44.0,145.2],[43.3,145.8],[42.9,144.4],[42.0,143.2],[42.5,140.8],
+      [41.4,140.2],[42.3,139.8],[43.3,140.4],[44.2,141.6]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Honshu", cLon: 138.0, cLat: 36.2, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [41.5,140.9],[40.5,141.5],[39.6,142.0],[38.3,141.0],[37.0,141.0],[35.7,140.8],
+      [35.0,139.8],[35.4,139.6],[34.6,138.9],[34.6,137.0],[33.5,135.8],[34.6,135.4],
+      [34.4,133.5],[34.0,130.9],[35.4,132.7],[35.6,135.2],[36.2,136.1],[37.5,137.3],
+      [37.9,139.0],[39.7,140.0],[41.2,140.3]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Kyushu", cLon: 131.0, cLat: 32.6, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [33.9,130.9],[33.2,131.7],[31.9,131.5],[31.0,130.7],[31.4,130.1],[32.7,129.8],[33.5,130.2]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Luzon", cLon: 121.2, cLat: 16.0, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [18.5,121.0],[18.2,122.3],[16.0,121.8],[14.2,122.8],[13.0,124.1],[12.6,123.9],
+      [13.7,121.0],[14.6,120.9],[14.8,120.1],[16.4,119.8],[17.6,120.4]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Mindanao", cLon: 125.0, cLat: 7.8, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [9.8,125.5],[8.5,126.4],[6.3,126.2],[5.6,125.4],[6.9,124.0],[7.2,122.0],
+      [8.6,123.4],[8.5,124.6],[9.0,125.5]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Borneo", cLon: 114.0, cLat: 0.5, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [7.0,117.0],[5.3,119.2],[4.2,118.0],[1.8,118.8],[0.8,117.5],[-1.2,116.8],
+      [-3.5,116.0],[-3.5,111.8],[-2.8,110.2],[0.0,109.3],[2.0,109.6],[3.2,113.0],
+      [5.0,115.0],[6.0,116.1]
+    ]
+  });
+
+
+  LANDMASSES.push({
+    name: "Sumatra", cLon: 101.5, cLat: -0.5, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [5.6,95.3],[5.2,97.5],[3.5,99.0],[1.8,101.4],[0.5,103.5],[-1.0,104.4],
+      [-3.0,106.0],[-5.9,105.8],[-5.5,104.5],[-3.8,102.2],[-1.5,100.4],[0.5,99.0],
+      [2.5,97.5],[4.2,96.1]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Java", cLon: 110.0, cLat: -7.3, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [-6.0,106.0],[-6.3,108.3],[-6.9,110.4],[-6.8,112.0],[-7.7,114.4],
+      [-8.7,114.4],[-8.2,111.5],[-7.7,109.0],[-7.3,106.4],[-6.8,105.2]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Celebes", cLon: 120.5, cLat: -2.0, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [1.7,125.1],[0.5,123.0],[0.8,120.0],[-1.5,119.3],[-3.5,119.0],[-5.6,119.5],
+      [-5.5,120.4],[-3.5,120.4],[-4.5,122.5],[-2.5,122.0],[-1.0,123.4],[0.5,124.5]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Nueva Guinea", cLon: 141.0, cLat: -5.5, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [-0.8,131.2],[-1.5,134.0],[-2.5,136.0],[-2.6,140.8],[-4.0,144.8],[-5.5,146.5],
+      [-6.6,147.8],[-8.5,148.5],[-10.6,150.7],[-10.2,148.5],[-9.4,147.1],[-8.0,145.0],
+      [-9.1,143.0],[-8.4,140.8],[-6.0,138.2],[-4.5,136.0],[-3.2,133.5],[-2.0,131.5]
+    ]
+  });
+
+
+  LANDMASSES.push({
+    name: "Australia", cLon: 134.0, cLat: -25.0, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [-10.7,142.5],[-12.5,143.3],[-14.5,144.8],[-16.9,145.8],[-19.3,146.8],
+      [-21.1,149.2],[-23.8,151.3],[-27.4,153.1],[-28.6,153.6],[-31.4,152.9],
+      [-33.9,151.2],[-35.1,150.7],[-37.5,149.9],[-38.9,146.4],[-38.3,144.7],
+      [-38.0,141.0],[-35.6,138.9],[-35.0,136.9],[-33.0,137.5],[-34.9,135.6],
+      [-32.5,134.0],[-31.6,131.1],[-32.2,128.0],[-33.9,122.0],[-34.5,118.7],
+      [-35.0,117.9],[-34.4,115.1],[-32.0,115.7],[-28.8,114.6],[-25.9,113.5],
+      [-21.8,114.1],[-20.3,118.6],[-18.0,122.2],[-16.4,122.9],[-14.2,125.6],
+      [-14.8,128.4],[-12.4,130.8],[-11.2,132.2],[-12.2,136.9],[-14.8,135.7],
+      [-16.5,138.0],[-17.5,140.8],[-15.0,141.6],[-12.2,141.9]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Tasmania", cLon: 146.6, cLat: -42.0, fill: "#2a6f4e", stroke: "#74c69d",
+    pts: [
+      [-40.7,144.7],[-41.1,146.8],[-41.3,148.3],[-43.2,147.9],[-43.6,146.8],
+      [-43.0,145.5],[-41.8,145.0]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Nueva Zelanda N", cLon: 175.5, cLat: -38.8, fill: "#38765a", stroke: "#95d5b2",
+    pts: [
+      [-34.4,172.7],[-35.5,174.5],[-36.8,174.8],[-37.7,178.5],[-39.5,176.9],
+      [-41.6,175.2],[-41.3,174.7],[-39.3,173.8],[-37.8,174.8],[-36.4,174.1]
+    ]
+  });
+
+  LANDMASSES.push({
+    name: "Nueva Zelanda S", cLon: 170.5, cLat: -43.8, fill: "#38765a", stroke: "#95d5b2",
+    pts: [
+      [-40.5,172.7],[-41.3,174.1],[-42.4,173.7],[-43.8,173.0],[-45.9,170.6],
+      [-46.6,168.8],[-46.2,166.7],[-44.7,167.6],[-42.7,170.9],[-41.5,171.9]
+    ]
+  });
+
+
+  // --- MALLA TOPOGRAFICA 3D Y MURO ANTARTICO ---
+  function drawBasinMesh() {
+    var latSteps = 36;
+    var lonSteps = 72;
+
+    // 1. Anillo de hielo perimetral de la Antartida (lat -74 a -90, borde a 3,180 km)
+    for (var s = 0; s < lonSteps; s++) {
+      var lon1 = (s / lonSteps) * 360 - 180;
+      var lon2 = ((s + 1) / lonSteps) * 360 - 180;
+      var p1 = project3D(polarToWorld3D(latToRadius(-74), lon1 + sim.chassisDeg, getElevationKm(latToRadius(-74))));
+      var p2 = project3D(polarToWorld3D(latToRadius(-74), lon2 + sim.chassisDeg, getElevationKm(latToRadius(-74))));
+      var p3 = project3D(polarToWorld3D(MAX_R, lon2 + sim.chassisDeg, MAX_ALT));
+      var p4 = project3D(polarToWorld3D(MAX_R, lon1 + sim.chassisDeg, MAX_ALT));
+
+      ctx.beginPath();
+      ctx.moveTo(p1.sx, p1.sy);
+      ctx.lineTo(p2.sx, p2.sy);
+      ctx.lineTo(p3.sx, p3.sy);
+      ctx.lineTo(p4.sx, p4.sy);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(180, 215, 240, 0.16)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(180, 215, 240, 0.25)";
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+    }
+
+    if (!showGrid.checked) return;
+
+    // 2. Paralelos concentricos sobre el perfil sinusoidal
+    for (var i = 0; i <= latSteps; i++) {
+      var lat = 90 - (i / latSteps) * 180;
+      var r = latToRadius(lat);
+      var alt = getElevationKm(r);
+      var isEquator = Math.abs(lat) < 0.1;
+      var isTropic = Math.abs(Math.abs(lat) - 25) < 0.1;
+
+      ctx.beginPath();
+      for (var j = 0; j <= lonSteps; j++) {
+        var lon = (j / lonSteps) * 360;
+        var pt3d = polarToWorld3D(r, lon + sim.chassisDeg, alt);
+        var proj = project3D(pt3d);
+        if (j === 0) ctx.moveTo(proj.sx, proj.sy);
+        else ctx.lineTo(proj.sx, proj.sy);
+      }
+      if (isEquator) {
+        ctx.strokeStyle = "rgba(92, 207, 230, 0.55)";
+        ctx.lineWidth = 1.4;
+      } else if (isTropic) {
+        ctx.strokeStyle = "rgba(255, 209, 102, 0.28)";
+        ctx.lineWidth = 1.0;
+      } else {
+        ctx.strokeStyle = "rgba(100, 140, 190, 0.14)";
+        ctx.lineWidth = 0.7;
+      }
+      ctx.stroke();
+    }
+
+    // 3. Meridianos radiales siguiendo la onda sinusoidal
+    for (var m = 0; m < 24; m++) {
+      var mLon = (m / 24) * 360 + sim.chassisDeg;
+      ctx.beginPath();
+      for (var k = 0; k <= latSteps; k++) {
+        var rM = (k / latSteps) * MAX_R;
+        var altM = getElevationKm(rM);
+        var pM = project3D(polarToWorld3D(rM, mLon, altM));
+        if (k === 0) ctx.moveTo(pM.sx, pM.sy);
+        else ctx.lineTo(pM.sx, pM.sy);
+      }
+      ctx.strokeStyle = "rgba(100, 140, 190, 0.14)";
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+    }
+  }
+
+  // --- RENDERIZADO 3D DE CONTINENTES CON ORDENAMIENTO DE PROFUNDIDAD ---
+  function drawLandmasses3D() {
+    var renderList = [];
+
+    for (var i = 0; i < LANDMASSES.length; i++) {
+      var land = LANDMASSES[i];
+      var projectedPts = [];
+      var sumDepth = 0;
+
+      for (var j = 0; j < land.pts.length; j++) {
+        var lat = land.pts[j][0];
+        var lon = land.pts[j][1];
+        var pt3d = geoToWorld3D(lat, lon, land.cLon);
+        var proj = project3D(pt3d);
+        projectedPts.push(proj);
+        sumDepth += proj.depth;
+      }
+
+      var center3d = geoToWorld3D(land.cLat, land.cLon, land.cLon);
+      var centerProj = project3D(center3d);
+
+      renderList.push({
+        land: land,
+        pts: projectedPts,
+        avgDepth: sumDepth / projectedPts.length,
+        center: centerProj
+      });
+    }
+
+    // Ordenar de mas lejano (mayor depth) a mas cercano (menor depth)
+    renderList.sort(function(a, b) {
+      return b.avgDepth - a.avgDepth;
+    });
+
+    for (var k = 0; k < renderList.length; k++) {
+      var item = renderList[k];
+      var pts = item.pts;
+      if (pts.length < 3) continue;
+
+      ctx.beginPath();
+      for (var p = 0; p < pts.length; p++) {
+        if (p === 0) ctx.moveTo(pts[p].sx, pts[p].sy);
+        else ctx.lineTo(pts[p].sx, pts[p].sy);
+      }
+      ctx.closePath();
+
+      ctx.fillStyle = item.land.fill;
+      ctx.fill();
+      ctx.lineWidth = Math.max(0.8, 1.2 * item.center.scale * 45);
+      ctx.strokeStyle = item.land.stroke;
+      ctx.stroke();
+
+      // Mostrar etiqueta si el continente es grande o el zoom es cercano
+      if (pts.length >= 14 || cam.zoom > 1.8) {
+        ctx.fillStyle = "rgba(216, 243, 220, 0.9)";
+        ctx.font = "bold 10px monospace";
+        ctx.fillText(item.land.name, item.center.sx - 24, item.center.sy);
+      }
+    }
+  }
+
+
+  // --- RENDERIZADO 3D DEL SOL COLIMADO Y LA LUNA (FASE III) ---
+  function drawCelestialBodies3D() {
+    if (!showCelestial.checked) return;
+
+    // 1. Carril orbital solar actual a 3,500 km de altitud
+    var sunRadiusKm = latToRadius(sim.sunLat);
+    var sunAltKm = 3500;
+    ctx.beginPath();
+    for (var i = 0; i <= 72; i++) {
+      var ang = (i / 72) * 360;
+      var pRing = project3D(polarToWorld3D(sunRadiusKm, ang, sunAltKm));
+      if (i === 0) ctx.moveTo(pRing.sx, pRing.sy);
+      else ctx.lineTo(pRing.sx, pRing.sy);
+    }
+    ctx.strokeStyle = "rgba(255, 209, 102, 0.22)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // 2. Posicion del Sol en 3D y su punto de impacto en la corteza
+    var sunWorld = polarToWorld3D(sunRadiusKm, sim.sunDeg, sunAltKm);
+    var groundAltKm = getElevationKm(sunRadiusKm);
+    var groundWorld = polarToWorld3D(sunRadiusKm, sim.sunDeg, groundAltKm);
+
+    var pSun = project3D(sunWorld);
+    var pGround = project3D(groundWorld);
+
+    // Cono de luz colimada desde 3,500 km hasta el terreno
+    var spotRadiusPx = 36 * pGround.scale * 55;
+    var grad = ctx.createRadialGradient(pGround.sx, pGround.sy, 2, pGround.sx, pGround.sy, Math.max(spotRadiusPx, 12));
+    grad.addColorStop(0, "rgba(255, 224, 130, 0.42)");
+    grad.addColorStop(0.5, "rgba(255, 190, 80, 0.16)");
+    grad.addColorStop(1, "rgba(255, 190, 80, 0)");
+
+    ctx.beginPath();
+    ctx.arc(pGround.sx, pGround.sy, Math.max(spotRadiusPx, 12), 0, Math.PI * 2);
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Haz colimado vertical
+    ctx.beginPath();
+    ctx.moveTo(pSun.sx, pSun.sy);
+    ctx.lineTo(pGround.sx - spotRadiusPx * 0.45, pGround.sy);
+    ctx.lineTo(pGround.sx + spotRadiusPx * 0.45, pGround.sy);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(255, 215, 110, 0.08)";
+    ctx.fill();
+
+    // Esfera solar brillante
+    ctx.beginPath();
+    ctx.arc(pSun.sx, pSun.sy, Math.max(5, 8 * pSun.scale * 55), 0, Math.PI * 2);
+    ctx.fillStyle = "#ffd166";
+    ctx.fill();
+    ctx.strokeStyle = "#fff3b0";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // 3. Luna colimada a 3,200 km de altitud (opuesta al Sol + desfase lunar)
+    var moonLat = -sim.sunLat * 0.8;
+    var moonRadiusKm = latToRadius(moonLat);
+    var moonDeg = (sim.sunDeg + 165) % 360;
+    var pMoon = project3D(polarToWorld3D(moonRadiusKm, moonDeg, 3200));
+
+    ctx.beginPath();
+    ctx.arc(pMoon.sx, pMoon.sy, Math.max(3.5, 5.5 * pMoon.scale * 55), 0, Math.PI * 2);
+    ctx.fillStyle = "#a8dadc";
+    ctx.fill();
+    ctx.strokeStyle = "#f1faee";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+
+  // --- SATELITES ORBITALES (FASE IV) Y CAMPO MAGNETICO TOROIDAL ---
+  function drawSatellitesAndMagnetism() {
+    if (!showCelestial.checked) return;
+
+    // 1. Anillo de satelites geoestacionarios relativos sobre el Ecuador (r = 10,000 km, alt = 1,800 km)
+    var satRadiusKm = latToRadius(0);
+    var satAltKm = 1800;
+    var satCount = 12;
+
+    ctx.beginPath();
+    for (var i = 0; i <= 72; i++) {
+      var a = (i / 72) * 360;
+      var pTrack = project3D(polarToWorld3D(satRadiusKm, a, satAltKm));
+      if (i === 0) ctx.moveTo(pTrack.sx, pTrack.sy);
+      else ctx.lineTo(pTrack.sx, pTrack.sy);
+    }
+    ctx.strokeStyle = "rgba(92, 207, 230, 0.16)";
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    for (var s = 0; s < satCount; s++) {
+      var sDeg = ((s / satCount) * 360 + sim.chassisDeg) % 360;
+      var pSat = project3D(polarToWorld3D(satRadiusKm, sDeg, satAltKm));
+      ctx.fillStyle = "#5ccfe6";
+      ctx.fillRect(pSat.sx - 2, pSat.sy - 2, 4, 4);
+    }
+
+    // 2. Arcos de flujo magnetico toroidal (Polo Norte central -> Muro Sur)
+    if (!showGrid.checked) return;
+    var magLines = 6;
+    for (var m = 0; m < magLines; m++) {
+      var mAz = (m / magLines) * 360 + sim.chassisDeg;
+      ctx.beginPath();
+      for (var step = 0; step <= 24; step++) {
+        var frac = step / 24;
+        var rMag = frac * MAX_R;
+        var groundZ = getElevationKm(rMag);
+        var arcZ = groundZ + Math.sin(frac * Math.PI) * 1400;
+        var pMag = project3D(polarToWorld3D(rMag, mAz, arcZ));
+        if (step === 0) ctx.moveTo(pMag.sx, pMag.sy);
+        else ctx.lineTo(pMag.sx, pMag.sy);
+      }
+      ctx.strokeStyle = "rgba(239, 71, 111, 0.14)";
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+    }
+  }
+
+
+  // --- MOTOR DE ENSAMBLAJE Y ORDEN DE CAPAS 3D ---
+  function drawElevationMarkers() {
+    if (!showGrid.checked) return;
+
+    var markers = [
+      { r: 0, alt: MAX_ALT, text: "POLO NORTE (3,180 km | 0°)" },
+      { r: 5000, alt: getElevationKm(5000), text: "45° N (Pendiente max 28.6°)" },
+      { r: 10000, alt: 0, text: "VALLE ECUADOR (0 km | 0°)" },
+      { r: 20000, alt: MAX_ALT, text: "MURO ANTARTIDA (3,180 km | 0°)" }
+    ];
+
+    ctx.font = "10px monospace";
+    for (var i = 0; i < markers.length; i++) {
+      var m = markers[i];
+      var p = project3D(polarToWorld3D(m.r, 0, m.alt));
+
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, 3, 0, Math.PI * 2);
+      ctx.fillStyle = "#5ccfe6";
+      ctx.fill();
+
+      ctx.fillStyle = "rgba(92, 207, 230, 0.85)";
+      ctx.fillText(m.text, p.sx + 7, p.sy - 4);
+    }
+  }
+
+  function render3D() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // Fondo estelar sutil en el espacio exterior de la boveda
+    ctx.fillStyle = "#05080c";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // 1. Malla sinusoidal y muro antartico
+    drawBasinMesh();
+
+    // 2. Continentes a escala real pegados a la pendiente de 28.6 grados
+    drawLandmasses3D();
+
+    // 3. Marcadores geodesicos clave
+    drawElevationMarkers();
+
+    // 4. Satelites geoestacionarios y campo magnetico toroidal
+    drawSatellitesAndMagnetism();
+
+    // 5. Sol colimado, haz de luz y Luna
+    drawCelestialBodies3D();
+  }
+
+
+  // --- CONTROLES INTERACTIVOS 3D (ORBITA, PAN, ZOOM Y VISTAS) ---
+  compSlider.addEventListener("input", function() {
+    sim.compensation = parseInt(compSlider.value, 10) / 100;
+    compVal.textContent = compSlider.value + "%";
+  });
+
+  zScaleSlider.addEventListener("input", function() {
+    sim.zExaggeration = parseFloat(zScaleSlider.value);
+    zScaleVal.textContent = sim.zExaggeration.toFixed(1) + "x";
+  });
+
+  btnProfile.addEventListener("click", function() {
+    cam.yaw = 0;
+    cam.pitch = 0.04;
+    cam.zoom = 1.15;
+    cam.panX = 0;
+    cam.panY = 80;
+  });
+
+  btnReset.addEventListener("click", function() {
+    cam.yaw = -0.45;
+    cam.pitch = 0.58;
+    cam.zoom = 2.1;
+    cam.panX = 0;
+    cam.panY = 30;
+  });
+
+
+  canvas.addEventListener("contextmenu", function(e) {
+    e.preventDefault();
+  });
+
+  canvas.addEventListener("mousedown", function(e) {
+    if (e.button === 2 || e.shiftKey) {
+      cam.panning = true;
+    } else {
+      cam.dragging = true;
+    }
+    cam.lastX = e.clientX;
+    cam.lastY = e.clientY;
+  });
+
+  window.addEventListener("mouseup", function() {
+    cam.dragging = false;
+    cam.panning = false;
+  });
+
+  window.addEventListener("mousemove", function(e) {
+    var dx = e.clientX - cam.lastX;
+    var dy = e.clientY - cam.lastY;
+    cam.lastX = e.clientX;
+    cam.lastY = e.clientY;
+
+    if (cam.dragging) {
+      cam.yaw += dx * 0.007;
+      cam.pitch = Math.min(Math.max(cam.pitch + dy * 0.007, -0.35), 1.55);
+    } else if (cam.panning) {
+      cam.panX += dx;
+      cam.panY += dy;
+    }
+  });
+
+  canvas.addEventListener("wheel", function(e) {
+    e.preventDefault();
+    var factor = e.deltaY < 0 ? 1.14 : 0.88;
+    cam.zoom = Math.min(Math.max(cam.zoom * factor, 0.45), 12.0);
+  });
+
+
+  // --- BUCLE DE FISICA SINCRONIZADA Y TELEMETRIA HUD ---
+  var lastTime = performance.now();
+
+  function animate(now) {
+    var dt = Math.min((now - lastTime) / 1000, 0.1);
+    lastTime = now;
+
+    // 1. Rotacion axial lenta del chasis (120 horas por vuelta, acelerada x900 para visualizacion)
+    var chassisDegPerSec = (360 / (120 * 3600)) * 900;
+    sim.chassisDeg = (sim.chassisDeg + chassisDegPerSec * dt) % 360;
+
+    // 2. Ciclo solar diferencial de 24 horas relativo al suelo (Regla 12)
+    var sunRelativeDegPerSec = (360 / (24 * 3600)) * 900;
+    sim.sunDeg = (sim.sunDeg + chassisDegPerSec * dt + sunRelativeDegPerSec * dt) % 360;
+
+    // 3. Oscilacion anual helicoidal entre Tropico de Cancer (+23.5) y Capricornio (-23.5)
+    sim.yearPhase = (sim.yearPhase + dt * 0.08) % (Math.PI * 2);
+    sim.sunLat = Math.sin(sim.yearPhase) * 23.5;
+
+    // 4. Actualizar telemetria HUD
+    document.getElementById("hudPitch").textContent = Math.round(cam.pitch * (180 / Math.PI));
+    document.getElementById("hudYaw").textContent = Math.round(((cam.yaw * (180 / Math.PI)) % 360 + 360) % 360);
+    document.getElementById("hudZoom").textContent = cam.zoom.toFixed(1);
+    document.getElementById("hudRot").textContent = sim.chassisDeg.toFixed(1);
+    document.getElementById("hudSun").textContent = sim.sunDeg.toFixed(1);
+
+    render3D();
+    requestAnimationFrame(animate);
+  }
+
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>
